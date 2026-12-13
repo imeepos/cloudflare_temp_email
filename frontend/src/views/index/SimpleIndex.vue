@@ -1,6 +1,6 @@
 <script setup>
-import { ref, onMounted, computed, watch } from 'vue'
-import { useI18n } from 'vue-i18n'
+import { ref, onMounted, computed, watch, onBeforeUnmount } from 'vue'
+import { useScopedI18n } from '@/i18n/app'
 import { useMessage } from 'naive-ui'
 import {
     ExitToAppFilled,
@@ -16,51 +16,32 @@ import { api } from '../../api'
 import Login from '../common/Login.vue'
 import AccountSettings from './AccountSettings.vue'
 import { processItem } from '../../utils/email-parser'
-import { utcToLocalDate } from '../../utils'
-import ShadowHtmlComponent from '../../components/ShadowHtmlComponent.vue'
+import MailContentRenderer from '../../components/MailContentRenderer.vue'
+import AddressSelect from '../../components/AddressSelect.vue'
+import AddressCredentialModal from '../../components/AddressCredentialModal.vue'
 
-const { jwt, settings, useSimpleIndex, useUTCDate, showAddressCredential } = useGlobalState()
+const { jwt, settings, useSimpleIndex, showAddressCredential, openSettings, loading, inboxShowTotal } = useGlobalState()
 const message = useMessage()
 
 // 邮件数据
 const currentPage = ref(1)
 const totalCount = ref(0)
-const loading = ref(false)
+const hasMore = ref()
+let requestedPage = null
 const currentMail = ref(null)
+const mailTranslation = ref(null)
+watch(() => currentMail.value?.id, () => { mailTranslation.value = null; })
 const showAccountSettingsCard = ref(false)
+const accountSettingsCard = ref(null)
+const currentAutoRefreshInterval = ref(60)
+const timer = ref(null)
 
-const { t } = useI18n({
-    messages: {
-        en: {
-            exitSimpleIndex: 'Exit Simple',
-            copyAddress: 'Copy',
-            addressCopied: 'Address copied successfully',
-            refreshMails: 'Refresh',
-            noMails: 'No mails found',
-            prevPage: 'Previous',
-            nextPage: 'Next',
-            refreshSuccess: 'Mails refreshed successfully',
-            mailCount: '{current} / {total} emails',
-            accountSettings: "Account Settings",
-            addressCredential: 'Mail Address Credential',
-            addressCredentialTip: 'Please copy the Mail Address Credential and you can use it to login',
-        },
-        zh: {
-            exitSimpleIndex: '退出极简',
-            copyAddress: '复制',
-            addressCopied: '地址复制成功',
-            refreshMails: '刷新',
-            noMails: '暂无邮件',
-            prevPage: '上一页',
-            nextPage: '下一页',
-            refreshSuccess: '邮件刷新成功',
-            mailCount: '{current} / {total} 封邮件',
-            accountSettings: "账户设置",
-            addressCredential: '邮箱地址凭证',
-            addressCredentialTip: '请复制邮箱地址凭证，你可以使用它登录你的邮箱。'
-        }
-    }
-})
+const { t } = useScopedI18n('views.index.SimpleIndex')
+
+const openAccountSettings = () => {
+    mailTranslation.value = null
+    showAccountSettingsCard.value = true
+}
 
 // 复制地址
 const copyAddress = async () => {
@@ -75,21 +56,71 @@ const copyAddress = async () => {
 // 获取邮件数据
 const fetchMails = async () => {
     if (!settings.value.address) return
+    const request = { page: currentPage.value }
+    requestedPage = request
     try {
-        const { results, count } = await api.fetch(`/api/mails?limit=1&offset=${currentPage.value - 1}`)
-        totalCount.value = count > 0 ? count : totalCount.value;
+        const pagination = inboxShowTotal.value ? '' : '&pagination=simple'
+        const { results, count, hasMore: more } = await api.fetch(`/api/mails?limit=1&offset=${request.page - 1}${pagination}`)
+        if (requestedPage !== request) return
+        if (typeof more === 'boolean' && !results.length && request.page > 1) {
+            currentPage.value = 1
+            return
+        }
         const rawMail = results && results.length > 0 ? results[0] : null
-        currentMail.value = rawMail ? await processItem(rawMail) : null
+        const mail = rawMail ? await processItem(rawMail) : null
+        if (requestedPage !== request) return
+        if (typeof count === 'number' && (request.page === 1 || count > 0)) totalCount.value = count
+        hasMore.value = typeof more === 'boolean' ? more : undefined
+        currentMail.value = mail
+        return true
     } catch (error) {
+        if (requestedPage !== request) return
         console.error('Failed to fetch mails:', error)
         message.error('获取邮件失败')
+    } finally {
+        if (requestedPage === request) requestedPage = null
+    }
+}
+
+const toggleCurrentMailUnread = async () => {
+    if (!currentMail.value || !openSettings.value.enableMailReadStatus) return
+    const mail = currentMail.value
+    const previousValue = mail.is_unread
+    const isUnread = previousValue !== 1
+    mail.is_unread = isUnread ? 1 : 0
+    try {
+        await api.fetch(`/api/mails/${mail.id}/read`, {
+            method: 'PATCH',
+            body: JSON.stringify({ isUnread }),
+            showLoading: false
+        })
+        message.success(t('readStatusUpdated'))
+    } catch {
+        mail.is_unread = previousValue
+    }
+}
+
+// 删除邮件
+const deleteMail = async () => {
+    if (!currentMail.value) return;
+    try {
+        await api.fetch(`/api/mails/${currentMail.value.id}`, { method: 'DELETE' });
+        message.success(t('deleteSuccess'));
+        currentMail.value = null;
+        await refreshMails();
+    } catch (error) {
+        console.error('Failed to delete mail:', error);
+        message.error('删除邮件失败');
     }
 }
 
 // 刷新邮件
 const refreshMails = async () => {
+    if (loading.value) return
     currentPage.value = 1
-    await fetchMails()
+    showAccountSettingsCard.value = false
+    currentAutoRefreshInterval.value = 60
+    if (!(await fetchMails())) return
     message.success(t('refreshSuccess'))
 }
 
@@ -97,7 +128,8 @@ const refreshMails = async () => {
 const currentPageDisplay = computed(() => currentPage.value)
 const totalPages = computed(() => Math.max(1, totalCount.value))
 const canGoPrev = computed(() => currentPage.value > 1)
-const canGoNext = computed(() => currentPage.value < totalPages.value)
+const canGoNext = computed(() => hasMore.value ?? (currentPage.value < totalPages.value))
+const isFirstPage = computed(() => currentPage.value === 1)
 
 const prevPage = async () => {
     if (canGoPrev.value) {
@@ -113,12 +145,30 @@ const nextPage = async () => {
 
 // 监听页面变化
 watch(currentPage, () => {
-    fetchMails()
+    if (requestedPage?.page !== currentPage.value) fetchMails()
 })
 
 onMounted(async () => {
+    // 启动自动刷新
+    timer.value = setInterval(async () => {
+        if (!isFirstPage.value) {
+            currentAutoRefreshInterval.value = 60
+            return
+        }
+        if (accountSettingsCard.value?.$el.querySelector('[data-custom-model-editing]')) return
+
+        if (--currentAutoRefreshInterval.value <= 0) {
+            await refreshMails()
+        }
+    }, 1000)
     await api.getSettings()
-    await fetchMails()
+    if (timer.value !== null) await fetchMails()
+})
+
+onBeforeUnmount(() => {
+    clearInterval(timer.value)
+    timer.value = null
+    requestedPage = null
 })
 </script>
 
@@ -133,7 +183,7 @@ onMounted(async () => {
         <div v-else>
             <n-card :bordered="false" embedded>
                 <div style="text-align: center; margin-bottom: 16px; font-size: 18px;">
-                    <n-text strong size="large">{{ settings.address }}</n-text>
+                    <AddressSelect :showCopy="false" size="small" />
                 </div>
                 <n-flex justify="center">
                     <n-button @click="refreshMails" :loading="loading" type="primary" tertiary size="small">
@@ -160,26 +210,31 @@ onMounted(async () => {
                         </template>
                         {{ t('exitSimpleIndex') }}
                     </n-button>
-                    <n-button @click="showAccountSettingsCard = true" tertiary size="small">
+                    <n-button @click="openAccountSettings" tertiary size="small">
                         <template #icon>
                             <n-icon>
                                 <SettingsFilled />
                             </n-icon>
                         </template>
-                        {{ t('accountSettings') }}
+                        {{ t('mailboxSettings') }}
                     </n-button>
                 </n-flex>
+                <div v-if="isFirstPage" style="text-align: center; margin-top: 12px;">
+                    <n-text depth="3" size="12">
+                        {{ t('refreshAfter', { msg: Math.max(0, currentAutoRefreshInterval) }) }}
+                    </n-text>
+                </div>
             </n-card>
 
             <!-- 账户设置卡片 -->
-            <n-card v-if="showAccountSettingsCard" :bordered="false" embedded closable
-                @close="showAccountSettingsCard = false" :title="t('accountSettings')">
+            <n-card v-if="showAccountSettingsCard" ref="accountSettingsCard" :bordered="false" embedded closable
+                @close="showAccountSettingsCard = false" :title="t('mailboxSettings')">
                 <AccountSettings />
             </n-card>
 
-            <n-card :bordered="false" embedded style="text-align: left;">
+            <n-card v-else :bordered="false" embedded style="text-align: start;">
 
-                <div v-if="totalCount > 1">
+                <div v-if="hasMore === undefined ? totalCount > 1 : (!isFirstPage || hasMore)">
                     <n-flex justify="space-between">
                         <n-button @click="prevPage" :disabled="!canGoPrev" text size="small">
                             <template #icon>
@@ -189,7 +244,7 @@ onMounted(async () => {
                             </template>
                             {{ t('prevPage') }}
                         </n-button>
-                        <n-text size="small">
+                        <n-text v-if="hasMore === undefined" size="small">
                             {{ t('mailCount', { current: currentPageDisplay, total: totalCount }) }}
                         </n-text>
                         <n-button @click="nextPage" :disabled="!canGoNext" text size="small" icon-placement="right">
@@ -207,35 +262,22 @@ onMounted(async () => {
                     <n-empty :description="t('noMails')" />
                 </div>
                 <div v-else>
-                    <h3 v-if="currentMail.subject">{{ currentMail.subject }}</h3>
-
-                    <n-space>
-                        <n-tag type="info">
-                            ID: {{ currentMail.id }}
-                        </n-tag>
-                        <n-tag type="info">
-                            {{ utcToLocalDate(currentMail.created_at, useUTCDate.value) }}
-                        </n-tag>
-                        <n-tag type="info">
-                            FROM: {{ currentMail.source }}
-                        </n-tag>
-                    </n-space>
-
+                    <h3 v-if="mailTranslation?.subject ?? currentMail.subject"
+                        :class="{ 'mail-title-unread': openSettings.enableMailReadStatus && currentMail.is_unread === 1 }">
+                        {{ mailTranslation?.subject ?? currentMail.subject }}
+                    </h3>
                     <div style="margin-top: 16px;">
-                        <ShadowHtmlComponent v-if="currentMail.message" :htmlContent="currentMail.message" />
-                        <pre v-else>{{ currentMail.text }}</pre>
+                        <MailContentRenderer v-model:translation="mailTranslation" :mail="currentMail" :showEMailTo="false" :showReply="false"
+                            :enableUserDeleteEmail="openSettings.enableUserDeleteEmail" :showSaveS3="false"
+                            :enableMailReadStatus="openSettings.enableMailReadStatus"
+                            :enableMailProcessing="settings.enableMailProcessing || settings.enableCustomMailProcessing"
+                            :onUpdateMailReadStatus="toggleCurrentMailUnread"
+                            :onDelete="deleteMail" />
                     </div>
                 </div>
             </n-card>
         </div>
-        <n-modal v-model:show="showAddressCredential" preset="dialog" :title="t('addressCredential')">
-            <span>
-                <p>{{ t("addressCredentialTip") }}</p>
-            </span>
-            <n-card embedded>
-                <b>{{ jwt }}</b>
-            </n-card>
-        </n-modal>
+        <AddressCredentialModal v-model:show="showAddressCredential" :address="settings.address" :jwt="jwt" />
     </div>
 </template>
 
@@ -248,5 +290,20 @@ onMounted(async () => {
 .n-card {
     margin-top: 20px;
     width: 100%;
+}
+
+.mail-title-unread {
+    font-weight: 700;
+}
+
+.mail-title-unread::before {
+    display: inline-block;
+    width: 7px;
+    height: 7px;
+    margin-inline-end: 8px;
+    border-radius: 50%;
+    background: #2080f0;
+    content: '';
+    vertical-align: middle;
 }
 </style>

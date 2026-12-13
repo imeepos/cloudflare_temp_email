@@ -23,8 +23,9 @@ This is a temporary email service that uses Cloudflare Workers to create a tempo
 [Install/Update Wrangler](https://developers.cloudflare.com/workers/wrangler/install-and-update/)
 
 ```bash
-npm install wrangler -g
+npm install -g pnpm@10 wrangler
 git clone https://github.com/dreamhunter2333/cloudflare_temp_email.git
+cd cloudflare_temp_email
 # Switch to the latest tag or the branch you want to deploy. You can also use the main branch directly.
 # git checkout $(git describe --tags $(git rev-list --tags --max-count=1))
 ```
@@ -33,14 +34,16 @@ git clone https://github.com/dreamhunter2333/cloudflare_temp_email.git
 
 ```bash
 # create a database, and copy the output to wrangler.toml in the next step
-wrangler d1 create dev
-wrangler d1 execute dev --file=db/schema.sql --remote
+wrangler d1 create temp-email-db
+wrangler d1 execute temp-email-db --file=db/schema.sql --remote
 # schema update, if you have initialized the database before this date, you can execute this command to update
-# wrangler d1 execute dev --file=db/2024-01-13-patch.sql --remote
-# wrangler d1 execute dev --file=db/2024-04-03-patch.sql --remote
+# wrangler d1 execute temp-email-db --file=db/2024-01-13-patch.sql --remote
+# wrangler d1 execute temp-email-db --file=db/2024-04-03-patch.sql --remote
 # create a namespace, and copy the output to wrangler.toml in the next step
-wrangler kv:namespace create DEV
+wrangler kv namespace create DEV --binding KV
 ```
+
+Use a D1 database name such as `temp-email-db` or `cloudflare-temp-email-prod`.
 
 ![d1](/readme_assets/d1.png)
 
@@ -51,9 +54,7 @@ The first deployment will prompt you to create a project. Please fill in `produc
 ```bash
 cd worker
 pnpm install
-cp wrangler.toml.template wrangler.toml
-# deploy
-pnpm run deploy
+test -e wrangler.toml || cp wrangler.toml.template wrangler.toml
 ```
 
 `wrangler.toml`
@@ -121,6 +122,7 @@ ENABLE_AUTO_REPLY = false
 # Footer text
 # COPYRIGHT = "Dream Hunter"
 # DISABLE_SHOW_GITHUB = true # Disable Show GitHub link
+# DISABLE_SHOW_GITHUB_FOR_USER = true # Hide GitHub link for normal users only
 # default send balance, if not set, it will be 0
 # DEFAULT_SEND_BALANCE = 1
 # the role which can send emails without limit, multiple roles can be separated by ,
@@ -138,9 +140,9 @@ ENABLE_AUTO_REPLY = false
 # FRONTEND_URL = "https://xxxx.xxx"
 # Enable check junk mail
 # ENABLE_CHECK_JUNK_MAIL = false
-# junk mail check list, if status exists and status is not pass, will be marked as junk mail
-# JUNK_MAIL_CHECK_LIST = = ["spf", "dkim", "dmarc"]
-# junk mail force check pass list, if no status or status is not pass, will be marked as junk mail
+# junk mail check list: reject registered failure/error results; none and SPF/DKIM neutral are treated as absent
+# JUNK_MAIL_CHECK_LIST = ["spf", "dkim", "dmarc"]
+# junk mail force pass list: every configured method must explicitly return pass
 # JUNK_MAIL_FORCE_PASS_LIST = ["spf", "dkim", "dmarc"]
 # remove attachment if size exceed 2MB, mail maybe mising some information due to parsing
 # REMOVE_EXCEED_SIZE_ATTACHMENT = true
@@ -170,6 +172,12 @@ you can find and test the worker's url in the  workers dashboard
 
 ![worker](/readme_assets/worker.png)
 
+Before deploying, edit `wrangler.toml`. Under `[[d1_databases]]`, keep `binding = "DB"` and enter the name and ID of the D1 database you created. Set `DOMAINS` and replace the example `JWT_SECRET` with a random value, for example from `openssl rand -hex 32`. If you enable `ADMIN_PASSWORDS` or `PASSWORDS`, choose your own passwords. Set `DEFAULT_DOMAINS` to real defaults from `DOMAINS`, or use `[]` to use all domains in `DOMAINS`.
+
+```bash
+pnpm run deploy
+```
+
 ## Cloudflare Email Routing
 
 Before you can bind an email address to your Worker, you need to enable Email Routing and have at least one verified email address.
@@ -183,11 +191,14 @@ enable email route and config email forward catch-all to the worker
 The first deployment will prompt you to create a project. Please fill in `production` for the `production` branch.
 
 ```bash
-cd frontend
+cd ../frontend
 pnpm install
-# add .env.local and modify VITE_API_BASE to your worker's url
-# VITE_API_BASE=https://xxx.xxx.workers.dev - don't put / in the end
-cp .env.example .env.local
+test -e .env.prod || cp .env.example .env.prod
+```
+
+Copy `.env.example` to `.env.prod` only if it does not exist. Edit `.env.prod` and set `VITE_API_BASE` to the HTTPS Worker URL without a trailing slash. The production build gives `.env.prod` priority over `.env.local`.
+
+```bash
 pnpm build --emptyOutDir
 pnpm run deploy
 ```

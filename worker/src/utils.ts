@@ -1,5 +1,6 @@
 import { Context } from "hono";
-import { createMimeMessage } from "mimetext";
+import { UserSettings, RoleAddressConfig } from "./models";
+import { CONSTANTS } from "./constants";
 
 export const getJsonObjectValue = <T = any>(
     value: string | any
@@ -61,6 +62,16 @@ export const saveSetting = async (
     return true;
 }
 
+export const deleteSetting = async (
+    c: Context<HonoCustomType>,
+    key: string
+) => {
+    await c.env.DB.prepare(
+        `DELETE FROM settings WHERE key = ?`
+    ).bind(key).run();
+    return true;
+}
+
 export const getStringValue = (value: any): string => {
     if (typeof value === "string") {
         return value;
@@ -94,18 +105,17 @@ export const getIntValue = (
     defaultValue: number = 0
 ): number => {
     if (typeof value === "number") {
-        return value;
+        return Number.isFinite(value) ? Math.trunc(value) : defaultValue;
     }
-    if (typeof value === "string") {
-        try {
-            return parseInt(value);
-        } catch (e) {
-            console.error(`Failed to parse int value: ${value}`);
-        }
-    }
-    return defaultValue;
-}
+    if (typeof value !== "string" || value.trim() === "") return defaultValue;
 
+    const parsed = Number(value);
+    if (!Number.isFinite(parsed)) return defaultValue;
+
+    // Validate the whole string, then keep the legacy integer interpretation.
+    const integer = parseInt(value);
+    return Number.isFinite(integer) ? integer : Math.trunc(parsed);
+};
 export const getStringArray = (
     value: string | string[] | undefined | null
 ): string[] => {
@@ -124,12 +134,97 @@ export const getStringArray = (
     return value;
 }
 
+export const trimLower = (
+    value: string | undefined | null
+): string => {
+    return getStringValue(value).trim().toLowerCase();
+}
+
+export const normalizeDomain = (
+    value: string | undefined | null
+): string => {
+    return trimLower(value);
+}
+
+export const normalizeDomains = (domains: string[]): string[] => {
+    return domains
+        .map((domain) => normalizeDomain(domain))
+        .filter((domain) => domain.length > 0);
+}
+
+export const getMailDomain = (
+    value: string | undefined | null
+): string => {
+    const address = getStringValue(value).trim();
+    const atIndex = address.lastIndexOf("@");
+    if (atIndex < 0) {
+        return "";
+    }
+    return normalizeDomain(address.slice(atIndex + 1));
+}
+
+export const normalizeAddressDomain = (
+    value: string | undefined | null
+): string => {
+    const address = getStringValue(value).trim();
+    const atIndex = address.lastIndexOf("@");
+    if (atIndex < 0) {
+        return address;
+    }
+    const localPart = address.slice(0, atIndex).trim();
+    const domain = normalizeDomain(address.slice(atIndex + 1));
+    if (!localPart || !domain) {
+        return address;
+    }
+    return `${localPart}@${domain}`;
+}
+
+export const includesDomain = (
+    domains: string[] | undefined | null,
+    domain: string | undefined | null
+): boolean => {
+    const normalizedDomain = normalizeDomain(domain);
+    if (!normalizedDomain || !domains || domains.length === 0) {
+        return false;
+    }
+    return normalizeDomains(domains).includes(normalizedDomain);
+}
+
+export const isDomainOrSubdomain = (
+    domain: string | undefined | null,
+    allowDomain: string | undefined | null
+): boolean => {
+    const normalizedDomain = normalizeDomain(domain);
+    const normalizedAllowDomain = normalizeDomain(allowDomain);
+    if (!normalizedDomain || !normalizedAllowDomain) {
+        return false;
+    }
+    return normalizedDomain === normalizedAllowDomain
+        || normalizedDomain.endsWith(`.${normalizedAllowDomain}`);
+}
+
+export const getDomainMapValue = <T>(
+    valueMap: Record<string, T> | undefined | null,
+    domain: string | undefined | null
+): T | null => {
+    const normalizedDomain = normalizeDomain(domain);
+    if (!normalizedDomain || !valueMap) {
+        return null;
+    }
+    for (const [key, value] of Object.entries(valueMap)) {
+        if (normalizeDomain(key) === normalizedDomain) {
+            return value;
+        }
+    }
+    return null;
+}
+
 export const getDefaultDomains = (c: Context<HonoCustomType>): string[] => {
     if (c.env.DEFAULT_DOMAINS == undefined || c.env.DEFAULT_DOMAINS == null) {
         return getDomains(c);
     }
-    const domains = getStringArray(c.env.DEFAULT_DOMAINS);
-    return domains || getDomains(c);
+    const domains = normalizeDomains(getStringArray(c.env.DEFAULT_DOMAINS));
+    return domains.length > 0 ? domains : getDomains(c);
 }
 
 export const getDomains = (c: Context<HonoCustomType>): string[] => {
@@ -139,29 +234,46 @@ export const getDomains = (c: Context<HonoCustomType>): string[] => {
     // check if DOMAINS is an array, if not use json.parse
     if (!Array.isArray(c.env.DOMAINS)) {
         try {
-            return JSON.parse(c.env.DOMAINS);
+            return normalizeDomains(JSON.parse(c.env.DOMAINS));
         } catch (e) {
             console.error("Failed to parse DOMAINS", e);
             return [];
         }
     }
-    return c.env.DOMAINS;
+    return normalizeDomains(c.env.DOMAINS);
+}
+
+export const getRandomSubdomainDomains = (c: Context<HonoCustomType>): string[] => {
+    if (!c.env.RANDOM_SUBDOMAIN_DOMAINS) {
+        return [];
+    }
+    return normalizeDomains(getStringArray(c.env.RANDOM_SUBDOMAIN_DOMAINS));
 }
 
 export const getUserRoles = (c: Context<HonoCustomType>): UserRole[] => {
     if (!c.env.USER_ROLES) {
         return [];
     }
+    const normalizeRoles = (roles: UserRole[]): UserRole[] => {
+        return roles.map((role) => ({
+            ...role,
+            domains: Array.isArray(role.domains)
+                ? normalizeDomains(role.domains)
+                : typeof role.domains === "string"
+                    ? normalizeDomains([role.domains])
+                    : role.domains,
+        }));
+    };
     // check if USER_ROLES is an array, if not use json.parse
     if (!Array.isArray(c.env.USER_ROLES)) {
         try {
-            return JSON.parse(c.env.USER_ROLES);
+            return normalizeRoles(JSON.parse(c.env.USER_ROLES));
         } catch (e) {
             console.error("Failed to parse USER_ROLES", e);
             return [];
         }
     }
-    return c.env.USER_ROLES;
+    return normalizeRoles(c.env.USER_ROLES);
 }
 
 export const getAnotherWorkerList = (c: Context<HonoCustomType>): AnotherWorker[] => {
@@ -181,20 +293,19 @@ export const getAnotherWorkerList = (c: Context<HonoCustomType>): AnotherWorker[
 }
 
 export const getPasswords = (c: Context<HonoCustomType>): string[] => {
-    if (!c.env.PASSWORDS) {
+    if (c.env.PASSWORDS === undefined || c.env.PASSWORDS === "") {
         return [];
     }
-    // check if PASSWORDS is an array, if not use json.parse
-    if (!Array.isArray(c.env.PASSWORDS)) {
-        try {
-            const res = JSON.parse(c.env.PASSWORDS) as string[];
-            return res.filter((item) => item.length > 0);
-        } catch (e) {
-            console.error("Failed to parse PASSWORDS", e);
-            return [];
+    try {
+        const passwords: unknown = Array.isArray(c.env.PASSWORDS)
+            ? c.env.PASSWORDS : JSON.parse(c.env.PASSWORDS);
+        if (!Array.isArray(passwords) || passwords.some(password => typeof password !== "string")) {
+            throw new Error("Invalid PASSWORDS configuration");
         }
+        return passwords.filter(password => password.length > 0);
+    } catch {
+        throw new Error("Invalid PASSWORDS configuration");
     }
-    return c.env.PASSWORDS.filter((item) => item.length > 0);
 }
 
 export const getAdminPasswords = (c: Context<HonoCustomType>): string[] => {
@@ -214,6 +325,13 @@ export const getAdminPasswords = (c: Context<HonoCustomType>): string[] => {
     return c.env.ADMIN_PASSWORDS.filter((item) => item.length > 0);
 }
 
+export const checkIsAdmin = (c: Context<HonoCustomType>): boolean => {
+    const adminPasswords = getAdminPasswords(c);
+    if (!adminPasswords.length) return false;
+    const adminAuth = c.req.raw.headers.get("x-admin-auth");
+    return !!adminAuth && adminPasswords.includes(adminAuth);
+}
+
 export const getEnvStringList = (value: string | string[] | undefined): string[] => {
     if (!value) {
         return [];
@@ -231,37 +349,11 @@ export const getEnvStringList = (value: string | string[] | undefined): string[]
     return value.filter((item) => item.length > 0);
 }
 
-export const sendAdminInternalMail = async (
-    c: Context<HonoCustomType>, toMail: string, subject: string, text: string
-): Promise<boolean> => {
-    try {
-
-        const msg = createMimeMessage();
-        msg.setSender({
-            name: "Admin",
-            addr: "admin@internal"
-        });
-        msg.setRecipient(toMail);
-        msg.setSubject(subject);
-        msg.addMessage({
-            contentType: 'text/plain',
-            data: text
-        });
-        const message_id = Math.random().toString(36).substring(2, 15);
-        const { success } = await c.env.DB.prepare(
-            `INSERT INTO raw_mails (source, address, raw, message_id) VALUES (?, ?, ?, ?)`
-        ).bind(
-            "admin@internal", toMail, msg.asRaw(), message_id
-        ).run();
-        if (!success) {
-            console.log(`Failed save message from admin@internal to ${toMail}`);
-        }
-        return success;
-    } catch (error) {
-        console.log("sendAdminInternalMail error", error);
-        return false;
-    }
-};
+export const isGlobalTurnstileEnabled = (c: Context<HonoCustomType>): boolean => {
+    return getBooleanValue(c.env.ENABLE_GLOBAL_TURNSTILE_CHECK)
+        && !!c.env.CF_TURNSTILE_SITE_KEY
+        && !!c.env.CF_TURNSTILE_SECRET_KEY;
+}
 
 export const checkCfTurnstile = async (
     c: Context<HonoCustomType>, token: string | undefined | null
@@ -296,6 +388,88 @@ export const checkUserPassword = (password: string) => {
     return true;
 }
 
+export const hashPassword = async (password: string): Promise<string> => {
+    // use crypto to hash password
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(password));
+    const hashArray = Array.from(new Uint8Array(digest));
+    return hashArray.map(byte => byte.toString(16).padStart(2, '0')).join('');
+}
+
+export const getMaxAddressCount = async (
+    c: Context<HonoCustomType>,
+    userRole: string | null | undefined,
+    settings: UserSettings
+): Promise<number> => {
+    if (!userRole) return settings.maxAddressCount;
+    const roleConfigs = await getJsonSetting<RoleAddressConfig>(c, CONSTANTS.ROLE_ADDRESS_CONFIG_KEY);
+    if (!roleConfigs) return settings.maxAddressCount;
+    const roleMaxCount = roleConfigs[userRole]?.maxAddressCount;
+    if (typeof roleMaxCount !== 'number') return settings.maxAddressCount;
+    if (roleMaxCount < 0) return settings.maxAddressCount;
+    return roleMaxCount;
+};
+
+/**
+ * 检查用户是否已达到地址数量限制
+ * @param c - Hono Context
+ * @param user_id - 用户 ID
+ * @param userRole - 用户角色
+ * @returns true 表示已超限，false 表示未超限
+ */
+export const isAddressCountLimitReached = async (
+    c: Context<HonoCustomType>,
+    user_id: number | string,
+    userRole: string | null | undefined
+): Promise<boolean> => {
+    const value = await getJsonSetting(c, CONSTANTS.USER_SETTINGS_KEY);
+    const settings = new UserSettings(value);
+    const maxAddressCount = await getMaxAddressCount(c, userRole, settings);
+
+    if (maxAddressCount <= 0) return false;
+
+    const { count } = await c.env.DB.prepare(
+        `SELECT COUNT(*) as count FROM users_address where user_id = ?`
+    ).bind(user_id).first<{ count: number }>() || { count: 0 };
+
+    return count >= maxAddressCount;
+};
+
+/**
+ * Convert HTML string to plain text for notification previews.
+ * Strips markup, converts linebreaks, decodes HTML entities and numeric character references.
+ *
+ * @param html - The HTML string to convert
+ * @returns Plain text representation of the HTML content
+ */
+export function htmlToText(html: string): string {
+    if (!html) return "";
+    return html
+        .replace(/<\s*(script|style|head|svg)[^>]*>[\s\S]*?<\s*\/\s*\1\s*>/gi, ' ')
+        .replace(/<!--[\s\S]*?-->/g, ' ')
+        .replace(/<a\b[^>]*\bhref=(["'])(.*?)\1[^>]*>([\s\S]*?)<\/a>/gi, ' $3 ')
+        .replace(/<\s*br\s*\/?>/gi, '\n')
+        .replace(/<\/\s*(p|div|tr|td|th|li|table|section|article|header|footer|h[1-6])\s*>/gi, '\n')
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/&nbsp;/gi, ' ')
+        .replace(/&amp;/gi, '&')
+        .replace(/&lt;/gi, '<')
+        .replace(/&gt;/gi, '>')
+        .replace(/&quot;/gi, '"')
+        .replace(/&#39;|&apos;/gi, "'")
+        .replace(/&#(\d+);/g, (_, code) => {
+            const num = parseInt(code, 10);
+            return num >= 0 && num <= 0x10ffff ? String.fromCodePoint(num) : '';
+        })
+        .replace(/&#x([0-9a-f]+);/gi, (_, code) => {
+            const num = parseInt(code, 16);
+            return num >= 0 && num <= 0x10ffff ? String.fromCodePoint(num) : '';
+        })
+        .replace(/[ \t\r\f\v]+/g, ' ')
+        .replace(/\n\s+/g, '\n')
+        .replace(/\n{3,}/g, '\n\n')
+        .trim();
+}
+
 export default {
     getJsonObjectValue,
     getSetting,
@@ -305,17 +479,27 @@ export default {
     getBooleanValue,
     getIntValue,
     getStringArray,
+    trimLower,
+    normalizeDomain,
+    normalizeDomains,
+    getMailDomain,
+    normalizeAddressDomain,
+    includesDomain,
+    getDomainMapValue,
     getDefaultDomains,
     getDomains,
+    getRandomSubdomainDomains,
     getUserRoles,
     getAnotherWorkerList,
     getPasswords,
     getAdminPasswords,
+    checkIsAdmin,
     getEnvStringList,
-    sendAdminInternalMail,
+    isGlobalTurnstileEnabled,
     checkCfTurnstile,
     checkUserPassword,
     getJsonSetting,
     getJsonValue: getJsonObjectValue,
-    getStringList: getStringArray
+    getStringList: getStringArray,
+    htmlToText
 }

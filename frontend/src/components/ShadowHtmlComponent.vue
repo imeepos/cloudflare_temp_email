@@ -1,6 +1,8 @@
 <template>
-    <div v-if="useFallback" v-html="htmlContent"></div>
-    <div v-else ref="shadowHost"></div>
+    <div class="mail-boundary">
+        <div v-if="useFallback" class="mail-document" :dir="direction" v-html="htmlContent"></div>
+        <div v-else ref="shadowHost" class="mail-document" :dir="direction"></div>
+    </div>
 </template>
 
 <script setup>
@@ -10,6 +12,14 @@ const props = defineProps({
     htmlContent: {
         type: String,
         required: true,
+    },
+    direction: {
+        type: String,
+        default: 'ltr',
+    },
+    isDark: {
+        type: Boolean,
+        default: false,
     },
 });
 
@@ -68,8 +78,19 @@ onBeforeUnmount(() => {
     shadowRoot = null;
 });
 
-// Update Shadow DOM when htmlContent changes
-watch(() => props.htmlContent, () => {
+// Update Shadow DOM when htmlContent or dark mode changes
+watch(() => [props.htmlContent, props.isDark], () => {
     renderShadowDom();
 }, { flush: 'post' });
 </script>
+
+<style scoped>
+.mail-boundary {
+    all: initial;
+    display: block;
+    width: 100%;
+    color-scheme: normal;
+    color: CanvasText;
+    background-color: Canvas;
+}
+</style>

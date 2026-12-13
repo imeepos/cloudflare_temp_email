@@ -4,13 +4,27 @@ type UserRole = {
     prefix: string | undefined | null
 }
 
+type SmtpImapProxyConfig = {
+    smtp?: {
+        host?: string
+        port?: number | string
+        starttls?: boolean | string
+    }
+    imap?: {
+        host?: string
+        port?: number | string
+        starttls?: boolean | string
+    }
+}
+
 type Bindings = {
     // bindings
     DB: D1Database
     KV: KVNamespace
-    RATE_LIMITER: any
-    SEND_MAIL: any
+    RATE_LIMITER: RateLimit
+    SEND_MAIL: SendEmail
     ASSETS: Fetcher
+    AI: Ai
 
     // config
     DEFAULT_LANG: string | undefined
@@ -24,26 +38,42 @@ type Bindings = {
     MAX_ADDRESS_LEN: string | number | undefined
     DEFAULT_DOMAINS: string | string[] | undefined
     DOMAINS: string | string[] | undefined
+    ENABLE_CREATE_ADDRESS_SUBDOMAIN_MATCH: string | boolean | undefined
+    RANDOM_SUBDOMAIN_DOMAINS: string | string[] | undefined
+    RANDOM_SUBDOMAIN_LENGTH: string | number | undefined
+    DISABLE_CUSTOM_ADDRESS_NAME: string | boolean | undefined
+    DISABLE_ADDRESS_UPDATED_AT: string | boolean | undefined
+    CREATE_ADDRESS_DEFAULT_DOMAIN_FIRST: string | boolean | undefined
     ADMIN_USER_ROLE: string | undefined
     USER_DEFAULT_ROLE: string | UserRole | undefined
     USER_ROLES: string | UserRole[] | undefined
     DOMAIN_LABELS: string | string[] | undefined
     PASSWORDS: string | string[] | undefined
     ADMIN_PASSWORDS: string | string[] | undefined
+    ADMIN_API_IP_WHITELIST: string | string[] | undefined
     DISABLE_ADMIN_PASSWORD_CHECK: string | boolean | undefined
     JWT_SECRET: string
     BLACK_LIST: string | undefined
     ENABLE_AUTO_REPLY: string | boolean | undefined
     ENABLE_WEBHOOK: string | boolean | undefined
+    DISABLE_USER_SYSTEM: string | boolean | undefined
     ENABLE_USER_CREATE_EMAIL: string | boolean | undefined
     DISABLE_ANONYMOUS_USER_CREATE_EMAIL: string | boolean | undefined
     ENABLE_USER_DELETE_EMAIL: string | boolean | undefined
+    ENABLE_ADDRESS_PASSWORD: string | boolean | undefined
+    ADDRESS_PASSWORD_LOGIN_ONLY: string | boolean | undefined
+    ENABLE_AGENT_EMAIL_INFO: string | boolean | undefined
+    ENABLE_REDEEM_CODE: string | boolean | undefined
+    REDEEM_CODE_URL: string | undefined
+    SMTP_IMAP_PROXY_CONFIG: string | SmtpImapProxyConfig | undefined
     ENABLE_INDEX_ABOUT: string | boolean | undefined
     DEFAULT_SEND_BALANCE: number | string | undefined
     NO_LIMIT_SEND_ROLE: string | undefined | null
     ADMIN_CONTACT: string | undefined
     COPYRIGHT: string | undefined
+    STATUS_URL: string | undefined
     DISABLE_SHOW_GITHUB: string | boolean | undefined
+    DISABLE_SHOW_GITHUB_FOR_USER: string | boolean | undefined
     FORWARD_ADDRESS_LIST: string | string[] | undefined
 
     ENABLE_CHECK_JUNK_MAIL: string | boolean | undefined
@@ -75,19 +105,52 @@ type Bindings = {
 
     // SMTP config
     SMTP_CONFIG: string | object | undefined
+    SEND_MAIL_DOMAINS: string | string[] | undefined
 
     // telegram config
     TELEGRAM_BOT_TOKEN: string
+    TELEGRAM_WEBHOOK_SECRET: string | undefined
     TG_MAX_ADDRESS: number | undefined
     TG_BOT_INFO: string | object | undefined
+    TG_ALLOW_USER_LANG: string | boolean | undefined
+    ENABLE_TG_PUSH_ATTACHMENT: string | boolean | undefined
 
     // webhook config
     FRONTEND_URL: string | undefined
+    BACKEND_URL: string | undefined
+
+    // AI extraction config
+    ENABLE_AI_EMAIL_EXTRACT: string | boolean | undefined
+    AI_EXTRACT_MODE: string | undefined
+    AI_EXTRACT_MODEL: string | undefined
+
+    ENABLE_MAIL_PROCESSING?: string | boolean
+    ENABLE_CUSTOM_MAIL_PROCESSING?: string | boolean
+    ENABLE_MAIL_PROCESSING_READ_FROM_SERVER?: string | boolean
+    MAIL_PROCESSING_MAX_INPUT_LENGTH?: string | number
+    MAIL_PROCESSING_PROVIDER?: string
+    MAIL_PROCESSING_MODEL?: string
+    MAIL_PROCESSING_BASE_URL?: string
+    MAIL_PROCESSING_API_KEY?: string
+    MAIL_PROCESSING_SUMMARY_PROMPT?: string
+    MAIL_PROCESSING_TRANSLATION_PROMPT?: string
+
+    // gzip compression for raw_mails
+    ENABLE_MAIL_GZIP: string | boolean | undefined
+    ENABLE_RAW_MAIL_CHUNKS: string | boolean | undefined
+    ENABLE_MAIL_READ_STATUS: string | boolean | undefined
+    ENABLE_ADDRESS_EXPIRY: string | boolean | undefined
+    CLEANUP_BATCH_SIZE: string | number | undefined
 }
+
+type JwtType = 'address_credential_login' | 'address_password_login'
 
 type JwtPayload = {
     address: string
     address_id: number
+    type?: JwtType
+    iat?: number
+    exp?: number
 }
 
 type UserPayload = {
@@ -122,6 +185,13 @@ type RPCEmailMessage = {
     headers: object | undefined | null,
 }
 
+type ParsedEmailAttachment = {
+    filename: string,
+    mimeType: string,
+    content: Uint8Array,
+    disposition: string,
+}
+
 type ParsedEmailContext = {
     rawEmail: string,
     parsedEmail?: {
@@ -129,11 +199,18 @@ type ParsedEmailContext = {
         subject: string,
         text: string,
         html: string,
-        headers?: Record<string, string>[]
+        headers?: Record<string, string>[],
+        attachments?: ParsedEmailAttachment[],
     } | undefined
 }
 
 type SubdomainForwardAddressList = {
     domains: string[] | undefined | null,
     forward: string,
+    deleteOriginal?: boolean,
+    // 来源地址正则匹配 (可选，兼容原配置)
+    sourcePatterns?: string[] | undefined | null,  // 来源地址正则表达式列表
+    sourceMatchMode?: 'any' | 'all' | undefined,   // 匹配模式: any-任一匹配, all-全部匹配
+    recipientPatterns?: string[] | undefined | null,
+    recipientMatchMode?: 'any' | 'all' | undefined,
 }

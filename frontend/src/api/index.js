@@ -3,12 +3,18 @@ import { h } from 'vue'
 import axios from 'axios'
 
 import i18n from '../i18n'
+import { getFingerprint } from '../utils/fingerprint'
+import { safeBearerHeader, safeHeaderValue } from '../utils/headers'
+import { sanitizeHtml } from '../utils/sanitize-html'
+import { APP_CONFIG } from '../config'
+import { createUserAccessTokenInterceptor } from './user-access-token-interceptor'
+import { ErrorCode } from './error-codes'
 
-const API_BASE = import.meta.env.VITE_API_BASE || "";
+const API_BASE = APP_CONFIG.API_BASE || "";
 const {
     loading, auth, jwt, settings, openSettings,
     userOpenSettings, userSettings, announcement,
-    showAuth, adminAuth, showAdminAuth, userJwt
+    showAuth, adminAuth, showAdminAuth, userJwt, showUserSystem
 } = useGlobalState();
 
 const instance = axios.create({
@@ -17,48 +23,93 @@ const instance = axios.create({
     validateStatus: (status) => status >= 200 && status <= 500
 });
 
+const responseInterceptors = [createUserAccessTokenInterceptor(instance)];
+
+const interceptResponse = async (path, response) => {
+    for (const { matches, handle } of responseInterceptors) {
+        if (matches(path, response)) return await handle(response);
+    }
+    return response;
+};
+
 const apiFetch = async (path, options = {}) => {
-    loading.value = true;
+    const showLoading = options.showLoading !== false;
+    if (showLoading) loading.value = true;
     try {
-        const response = await instance.request(path, {
+        // Get browser fingerprint for request tracking
+        const fingerprint = await getFingerprint();
+
+        // Skip auth headers whose value is empty / "undefined" / contains
+        // control chars (otherwise axios throws "Invalid character in header
+        // content" before the request is sent — see issue #1000).
+        const headers = {
+            'x-lang': i18n.global.locale.value,
+            'x-fingerprint': fingerprint,
+            'Content-Type': 'application/json',
+        };
+        const userTokenHeader = safeHeaderValue(options.userJwt || userJwt.value);
+        if (userTokenHeader) headers['x-user-token'] = userTokenHeader;
+        const userAccessHeader = safeHeaderValue(userSettings.value.access_token);
+        if (userAccessHeader) headers['x-user-access-token'] = userAccessHeader;
+        const customAuthHeader = safeHeaderValue(auth.value);
+        if (customAuthHeader) headers['x-custom-auth'] = customAuthHeader;
+        const adminAuthHeader = safeHeaderValue(adminAuth.value);
+        if (adminAuthHeader) headers['x-admin-auth'] = adminAuthHeader;
+        const authorizationHeader = safeBearerHeader(jwt.value);
+        if (authorizationHeader) headers['Authorization'] = authorizationHeader;
+
+        const initialResponse = await instance.request(path, {
             method: options.method || 'GET',
             data: options.body || null,
-            headers: {
-                'x-lang': i18n.global.locale.value,
-                'x-user-token': options.userJwt || userJwt.value,
-                'x-user-access-token': userSettings.value.access_token,
-                'x-custom-auth': auth.value,
-                'x-admin-auth': adminAuth.value,
-                'Authorization': `Bearer ${jwt.value}`,
-                'Content-Type': 'application/json',
-            },
+            timeout: options.timeout,
+            headers,
         });
-        if (response.status === 401 && path.startsWith("/admin")) {
+        const response = await interceptResponse(path, initialResponse);
+        if (ErrorCode.isAdminAuthError(response)) {
             showAdminAuth.value = true;
         }
-        if (response.status === 401 && openSettings.value.auth) {
+        if (ErrorCode.isSiteAuthError(response)) {
             showAuth.value = true;
         }
         if (response.status >= 300) {
-            throw new Error(`[${response.status}]: ${response.data}` || "error");
+            throw new Error(`[${response.status}]: ${response.data?.message || response.data}`);
         }
         const data = response.data;
         return data;
     } catch (error) {
         if (error.response) {
-            throw new Error(`Code ${error.response.status}: ${error.response.data}` || "error");
+            throw new Error(`Code ${error.response.status}: ${error.response.data?.message || error.response.data}`);
         }
         throw error;
     } finally {
-        loading.value = false;
+        if (showLoading) loading.value = false;
     }
+}
+
+const proxyMailProcessing = async (mailId, body, signal) => {
+    const url = new URL(API_BASE.replace(/\/+$/, '') + `/api/mails/${mailId}/custom-model`, window.location.origin);
+    const authorization = safeBearerHeader(jwt.value);
+    if (window.location.protocol !== 'https:' || url.protocol !== 'https:' || !authorization) {
+        throw new Error('Secure mailbox session required');
+    }
+    const headers = { 'Content-Type': 'application/json', Authorization: authorization, 'x-lang': i18n.global.locale.value };
+    const password = safeHeaderValue(auth.value);
+    if (password) headers['x-custom-auth'] = password;
+    const response = await fetch(url, {
+        method: 'POST', headers, body: JSON.stringify(body), redirect: 'error', cache: 'no-store',
+        credentials: 'same-origin', referrerPolicy: 'no-referrer',
+        signal: AbortSignal.any([signal, AbortSignal.timeout(120_000)]),
+    });
+    if (!response.ok) throw new Error('Custom model proxy request failed');
+    return response.json();
 }
 
 const getOpenSettings = async (message, notification) => {
     try {
         const res = await api.fetch("/open_api/settings");
+        const domains = Array.isArray(res["domains"]) ? res["domains"] : [];
         const domainLabels = res["domainLabels"] || [];
-        if (res["domains"]?.length < 1) {
+        if (domains.length < 1) {
             message.error("No domains found, please check your worker settings");
         }
         Object.assign(openSettings.value, {
@@ -69,22 +120,36 @@ const getOpenSettings = async (message, notification) => {
             maxAddressLen: res["maxAddressLen"] || 30,
             needAuth: res["needAuth"] || false,
             defaultDomains: res["defaultDomains"] || [],
-            domains: res["domains"].map((domain, index) => {
+            randomSubdomainDomains: res["randomSubdomainDomains"] || [],
+            domains: domains.map((domain, index) => {
                 return {
                     label: domainLabels.length > index ? domainLabels[index] : domain,
                     value: domain
                 }
             }),
             adminContact: res["adminContact"] || "",
+            disableUserSystem: res["disableUserSystem"] === true,
             enableUserCreateEmail: res["enableUserCreateEmail"] || false,
             disableAnonymousUserCreateEmail: res["disableAnonymousUserCreateEmail"] || false,
+            disableCustomAddressName: res["disableCustomAddressName"] || false,
             enableUserDeleteEmail: res["enableUserDeleteEmail"] || false,
+            enableMailReadStatus: res["enableMailReadStatus"] === true,
+            enableAddressExpiry: res["enableAddressExpiry"] === true,
             enableAutoReply: res["enableAutoReply"] || false,
             enableIndexAbout: res["enableIndexAbout"] || false,
             copyright: res["copyright"] || openSettings.value.copyright,
             cfTurnstileSiteKey: res["cfTurnstileSiteKey"] || "",
             enableWebhook: res["enableWebhook"] || false,
             isS3Enabled: res["isS3Enabled"] || false,
+            showGithubForUser: res["showGithubForUser"] ?? openSettings.value.showGithubForUser,
+            enableAddressPassword: res["enableAddressPassword"] || false,
+            addressPasswordLoginOnly: res["addressPasswordLoginOnly"] === true,
+            enableAgentEmailInfo: res["enableAgentEmailInfo"] || false,
+            enableRedeemCode: res["enableRedeemCode"] || false,
+            redeemCodeUrl: res["redeemCodeUrl"] || "",
+            smtpImapProxyConfig: res["smtpImapProxyConfig"] || openSettings.value.smtpImapProxyConfig,
+            statusUrl: res["statusUrl"] || "",
+            enableGlobalTurnstileCheck: res["enableGlobalTurnstileCheck"] || false,
         });
         if (openSettings.value.needAuth) {
             showAuth.value = true;
@@ -98,7 +163,7 @@ const getOpenSettings = async (message, notification) => {
             notification.info({
                 content: () => {
                     return h("div", {
-                        innerHTML: announcement.value
+                        innerHTML: sanitizeHtml(announcement.value)
                     });
                 }
             });
@@ -111,18 +176,31 @@ const getOpenSettings = async (message, notification) => {
 }
 
 const getSettings = async () => {
+    const requestJwt = jwt.value;
     try {
-        if (typeof jwt.value != 'string' || jwt.value.trim() === '' || jwt.value === 'undefined') {
+        if (typeof requestJwt != 'string' || requestJwt.trim() === '' || requestJwt === 'undefined') {
             return "";
         }
-        const res = await apiFetch("/api/settings");;
+        const res = await apiFetch("/api/settings");
+        if (jwt.value !== requestJwt) return;
+        if (res.new_address_token) {
+            jwt.value = res.new_address_token;
+        }
         settings.value = {
             address: res["address"],
             auto_reply: res["auto_reply"],
             send_balance: res["send_balance"],
+            enableMailProcessing: res["enableMailProcessing"],
+            enableCustomMailProcessing: res["enableCustomMailProcessing"],
+            enableMailProcessingReadFromServer: res["enableMailProcessingReadFromServer"],
+            fetched: true,
         };
     } finally {
-        settings.value.fetched = true;
+        if (jwt.value === requestJwt) {
+            settings.value.fetched = true;
+        } else if (!settings.value.fetched) {
+            await getSettings();
+        }
     }
 }
 
@@ -139,8 +217,10 @@ const getUserOpenSettings = async (message) => {
 }
 
 const getUserSettings = async (message) => {
+    if (!openSettings.value.fetched) return;
+
     try {
-        if (!userJwt.value) return;
+        if (!showUserSystem.value || !userJwt.value) return;
         const res = await api.fetch("/user_api/settings")
         Object.assign(userSettings.value, res)
         // auto refresh user jwt
@@ -195,6 +275,7 @@ const bindUserAddress = async () => {
 
 export const api = {
     fetch: apiFetch,
+    proxyMailProcessing,
     getSettings,
     getOpenSettings,
     getUserOpenSettings,

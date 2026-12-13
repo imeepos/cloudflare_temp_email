@@ -8,7 +8,7 @@
 ```bash
 cd worker
 pnpm install
-cp wrangler.toml.template wrangler.toml
+test -e wrangler.toml || cp wrangler.toml.template wrangler.toml
 ```
 
 ## 创建 KV 缓存
@@ -20,13 +20,15 @@ cp wrangler.toml.template wrangler.toml
 通过命令行创建 KV 缓存，或者在 Cloudflare 控制台创建，然后复制对应配置到 `wrangler.toml` 文件中
 
 ```bash
-wrangler kv:namespace create DEV
+wrangler kv namespace create DEV --binding KV
 ```
 
 ## 修改 `wrangler.toml` 配置文件
 
 > [!NOTE] 注意
 > 更多变量的配置请查看 [worker变量说明](/zh/guide/worker-vars)
+
+部署前编辑 `wrangler.toml`。在 `[[d1_databases]]` 中保留 `binding = "DB"`，填入新建 D1 的名称和 ID。设置 `DOMAINS`，并用随机值替换示例 `JWT_SECRET`，可用 `openssl rand -hex 32` 生成。如果启用 `ADMIN_PASSWORDS` 或 `PASSWORDS`，请设置自己的密码。 把 `DEFAULT_DOMAINS` 改成 `DOMAINS` 中的实际默认域名，或设为 `[]` 以使用 `DOMAINS` 全部域名。
 
 ```toml
 name = "cloudflare_temp_email"
@@ -35,6 +37,8 @@ compatibility_date = "2024-09-23"
 compatibility_flags = [ "nodejs_compat" ]
 
 # 如果你想使用自定义域名，你需要添加 routes 配置
+# 将 pattern 替换为你自己的域名，该域名需要已添加到你的 Cloudflare 账户中
+# 配置后 Worker 将通过该自定义域名提供服务，而非默认的 *.workers.dev 域名
 # routes = [
 #  { pattern = "temp-email-api.xxxxx.xyz", custom_domain = true },
 # ]
@@ -59,11 +63,14 @@ compatibility_flags = [ "nodejs_compat" ]
 PREFIX = "tmp"
 # 用于临时邮箱的所有域名, 支持多个域名
 DOMAINS = ["xxx.xxx1" , "xxx.xxx2"]
-# 用于生成 jwt 的密钥, jwt 用于给用户登录以及鉴权
+# 用于签名 JWT 的密钥，JWT 用于登录鉴权
+# 请使用随机字符串，例如通过 openssl rand -hex 32 生成
 JWT_SECRET = "xxx"
 
 # admin 控制台密码, 不配置则不允许访问控制台
 # ADMIN_PASSWORDS = ["123", "456"]
+# Admin API IP 白名单，同时限制管理员密码和 Admin 用户令牌访问
+# ADMIN_API_IP_WHITELIST = ["203.0.113.10"]
 
 # 是否允许用户创建邮件, 不配置则不允许
 ENABLE_USER_CREATE_EMAIL = true
@@ -95,6 +102,13 @@ database_id = "xxx" # D1 数据库 ID
 # service = "auth-inbox"
 ```
 
+> [!NOTE]
+> 如果不想把密码写在 `wrangler.toml` 中，`ADMIN_PASSWORDS` 和 `PASSWORDS` 也可以配置为 secret。secret 的值总是字符串，所以需要输入 JSON 数组，例如 `["my-password"]`。直接输入 `my-password` 会解析失败：`PASSWORDS` 配置错误时返回 `500 / Invalid PASSWORDS configuration`，不会关闭密码保护；`ADMIN_PASSWORDS` JSON 解析失败时无法使用管理员密码登录。
+>
+> ```bash
+> pnpm wrangler secret put ADMIN_PASSWORDS
+> ```
+
 ## 部署带有前端页面的 worker(可选)
 
 > [!NOTE]
@@ -104,9 +118,10 @@ database_id = "xxx" # D1 数据库 ID
 确认已构建前端资源到 `frontend/dist` 目录
 
 ```bash
-cd frontend
+cd ../frontend
 pnpm install --no-frozen-lockfile
 pnpm build:pages
+cd ../worker
 ```
 
 `worker` 目录下的 `wrangler.toml` 文件中添加下面的配置
@@ -135,6 +150,7 @@ pnpm wrangler secret put TELEGRAM_BOT_TOKEN
 
 ```bash
 pnpm run deploy
+cd ..
 ```
 
 部署成功之后再路由中可以看到 `worker` 的 `url`，控制台也会输出 `worker` 的 `url`
